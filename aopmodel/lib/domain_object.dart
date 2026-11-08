@@ -245,7 +245,14 @@ class RestURLFactory {
 
   (String, String) getIdStatement(int id) => ('GET', '$rootUrl$_tableName/$id');
 
+  /// The clause must be percent-encoded: the server decodes the query string,
+  /// so a raw `like '%castlepoint%'` arrives as `like '<0xCA>stlepoint%'`
+  /// (`%ca` is read as a hex byte) and matches nothing.
   (String, String) getSomeStatement(String whereClause,
           {String orderBy = 'created_on'}) =>
-      ('GET', '$_tableName/?where=$whereClause&orderby=$orderBy');
+      (
+        'GET',
+        '$_tableName/?where=${Uri.encodeQueryComponent(whereClause)}'
+            '&orderby=${Uri.encodeQueryComponent(orderBy)}'
+      );
 } // of RestURLFactory
