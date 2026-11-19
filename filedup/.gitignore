@@ -1,0 +1,11 @@
+# Files and directories created by pub.
+.dart_tool/
+.packages
+
+# Conventional directory for build output.
+build/
+
+# Generated lists of file paths: kept locally, not published.
+/bin/delete1.sh
+/bin/delete2.sh
+/dedup_on_taken_date.sh
