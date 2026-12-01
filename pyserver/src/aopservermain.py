@@ -1019,6 +1019,27 @@ def photos_public(name: str):
     # hold on to an old copy.
     return FileResponse(path=fullFileName, headers={'Cache-Control': 'no-store'})
 
+# Frank Roberts' family films, for relatives who have no login.  The page is
+# all_our_photos_app/web/franks-videos.html.  It asks for NNN.mp4 and NNN.jpg;
+# on disk they are 'NNN - Title.mp4' in this month, with the picture of the same
+# name under thumbnails/.  Nothing else in the month matches that pattern, so
+# nothing else is reachable without a session.
+FRANKS_FILMS_DIR = os.path.join(ROOT_DIR, '2026-04')
+FRANKS_FILMS_SUBDIRS = {'mp4': '', 'jpg': 'thumbnails'}
+
+@app.get('/franks-videos/{number}.{extension}')
+def franks_film(number: str, extension: str):
+    subdir = FRANKS_FILMS_SUBDIRS.get(extension)
+    if subdir is not None and re.fullmatch(r'[0-9]{3}', number):
+        folder = os.path.join(FRANKS_FILMS_DIR, subdir)
+        names = os.listdir(folder) if os.path.isdir(folder) else []
+        for name in names:
+            if name.startswith(f'{number} - ') and name.endswith(f'.{extension}'):
+                return FileResponse(
+                    path=os.path.join(folder, name),
+                    headers={'Cache-Control': 'public, max-age=86400'})
+    raise HTTPException(status_code=404, detail='No such film')
+
 @app.get('/photos/{aPath:path}')
 def photos(request: Request,aPath:str):
     get_session_from_request(request)
