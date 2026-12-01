@@ -28,6 +28,17 @@ APIs use cookie/header-based auth with "Preserve" cookie containing JSON:
 {"jam": "<session_id>"}
 ```
 
+The `jam` value is a signed ticket, not the bare session id. It changes at every
+server start, so run a single worker; the apps sign in again when opened.
+
+Each route checks the session itself (`get_session_from_request`); there is no
+global check. `pyserver/src/test/test_session_auth.py` fails if a GET route
+answers without a session and is not listed there as public.
+
+### Deliberately public (no login)
+- `all_our_photos_app/web/franks-videos.html` and `GET /franks-videos/{NNN}.{mp4|jpg}` - a backdoor for relatives to watch Frank Roberts' films. It serves `NNN - Title` files from the `2026-04` photo folder. Read "Frank's videos" in `readme.md` before changing the route, or renaming or adding files there.
+- `GET /public/{name}` - anything placed in `<photos>/public`.
+
 ## Configuration Files
 
 - `pyserver/config.json` - Backend config (DB credentials, photo paths, named SQL queries)

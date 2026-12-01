@@ -11,6 +11,8 @@ import io
 import math
 import random
 import hashlib
+import hmac
+import secrets
 from datetime import datetime
 from src.aopmodel import *
 from src.geo import dmsToDeg,getLocation,trimLocation
@@ -97,25 +99,51 @@ async def version():
 async def favicon():
     return FileResponse('favicon.ico')
 
+# A session's ticket (the 'jam' value) is its database id plus a keyed tag.
+# Ids are consecutive, so accepting a bare id would let anyone sign in by
+# counting.  The ticket is still one positive 63-bit integer, because the apps
+# parse it as a number.
+SESSION_ID_BITS = 23
+SESSION_TAG_BITS = 40
+# Made afresh at every start, so a restart signs everybody out and the apps sign
+# in again when next opened.  Each process makes its own: run only one worker.
+SESSION_KEY = secrets.token_bytes(32)
+
+def make_ticket(session_id: int) -> int:
+    if not 0 < session_id < (1 << SESSION_ID_BITS):
+        raise ValueError(f'session id {session_id} does not fit in a ticket')
+    digest = hmac.new(SESSION_KEY, str(session_id).encode(), hashlib.sha256).digest()
+    tag = int.from_bytes(digest[:SESSION_TAG_BITS // 8], 'big')
+    return (tag << SESSION_ID_BITS) | session_id
+
+def ticket_session_id(ticket: int) -> int | None:
+    """The session id inside [ticket], or None unless this server issued it."""
+    session_id = ticket & ((1 << SESSION_ID_BITS) - 1)
+    if ticket <= 0 or session_id == 0:
+        return None
+    if not hmac.compare_digest(str(ticket), str(make_ticket(session_id))):
+        return None
+    return session_id
+
 @app.get('/ses/{user}/{password}/{source}')
 async def makeSession(response: Response, user,password,source):
     user     = re.sub(r'[^a-zA-Z0-9]', '', user)[:20]
     password = re.sub(r'[^a-zA-Z0-9]', '', password)[:20]
     source   = re.sub(r'[^a-zA-Z0-9]', '', source)[:20]
     rows = raw_sql(f"select spsessioncreate('{user}','{password}','{source}') as sessionid")
-    sessionid = rows[0]['sessionid']  
-    response_data = {"jam":f"{sessionid}" }
+    sessionid = rows[0]['sessionid']
     if sessionid < 0:
         response.delete_cookie(key='Preserve')
         response.delete_cookie(key='jam')
-    else:
-        response.set_cookie(key='jam', value=f"{sessionid}")
-        response.set_cookie(key='Preserve', value=json.dumps({"jam": f"{sessionid}"}))
-    return response_data
+        return {"jam": f"{sessionid}"}
+    jam = f"{make_ticket(sessionid)}"
+    response.set_cookie(key='jam', value=jam)
+    response.set_cookie(key='Preserve', value=json.dumps({"jam": jam}))
+    return {"jam": jam}
 
 @app.get('/find/{key}')
 async def find(request: Request, key:str):
-#    (updated_user,user_id) = username_and_id(request)
+    get_session_from_request(request)
     queryList = config['find']
     if queryList == None or not key in queryList:
         raise HTTPException(status_code=404,detail='not found in line')
@@ -406,9 +434,10 @@ def fit_crop_box(box, actual_size, recorded_size):
 
 @app.get('/crop/{id:int}/{left:int}/{top:int}/{right:int}/{bottom:int}')
 async def cropPic(request: Request,id:int, left: int,top: int, right: int, bottom: int) -> Snap:
+    # Outside the try below, which would turn a 401 into a 500.
+    session = get_session_from_request(request)
     try:
         progress = 'check security'
-        session = get_session_from_request(request)
         current_user = get_user_from_session(session)
         original_snap = get_snap(request,id)
         aPath = original_snap.file_name
@@ -578,6 +607,9 @@ async def rotateThumbnail(request: Request, snap_id: int):
 
 @app.get('/rotate/{angle}/{aPath:path}')
 async def rotatePic(request: Request,angle: int, aPath: str):
+    # Both checks sit outside the try below, which would turn them into a 500.
+    get_session_from_request(request)
+    safe_photos_path(aPath)
     if angle==0:
         return photos(request,aPath)
     try:
@@ -625,6 +657,7 @@ async def rotatePic(request: Request,angle: int, aPath: str):
     
 @app.post('/upload2/{modified}/{filename}/{sourceDevice}')
 async def uploader(request: Request, modified: str, filename: str, sourceDevice: str, myfile:UploadFile): #modified: str,filename: str,
+    get_session_from_request(request)  # before anything is written to disk
     try:
         filename = os.path.basename(filename)
         progress : str = 'reading image'
@@ -698,6 +731,7 @@ def flatten_dict(d: dict) -> dict:
         
 @app.post('/upload_video/{modified}/{filename}/{sourceDevice}')
 async def upload_video(request: Request, modified: str, filename: str, sourceDevice: str, video: UploadFile = File(...)):
+    get_session_from_request(request)  # before anything is written to disk
     try:
         filename = os.path.basename(filename)
         progress : str = 'reading video'
@@ -925,7 +959,6 @@ def raw_sql(sqlText: str, values = None, asDictionary: bool = True):
 user_list = raw_sql('select * from aopusers')
 
 def get_session_from_request(request: Request) -> Session:
-    jam = None
     preserve = request.cookies.get('Preserve')
     if preserve is None:
         if 'Preserve' not in request.headers:
@@ -933,12 +966,17 @@ def get_session_from_request(request: Request) -> Session:
         preserve = request.headers['Preserve']
 
     try:
-        jam1 = json.loads(preserve)
-        jam = jam1['jam']
-    except json.JSONDecodeError:
+        ticket = int(json.loads(preserve)['jam'])
+    except (ValueError, TypeError, KeyError, OverflowError):
         raise HTTPException(status_code=401, detail='Unauthorized: Invalid Preserve format')
-    if jam is None : raise HTTPException(status_code=403,detail='No musicians')
-    return get_session(request,int(jam))    # type: ignore
+    session_id = ticket_session_id(ticket)
+    if session_id is None:
+        raise HTTPException(status_code=401, detail='Unauthorized: please sign in again')
+    # Not get_sessions(): that route calls back here to check its own caller.
+    rows = raw_sql('SELECT * FROM aopsessions WHERE id = %s', (session_id,))
+    if not rows:
+        raise HTTPException(status_code=401, detail='Unauthorized: no such session')
+    return Session(**rows[0])
 
 
 
@@ -1019,11 +1057,13 @@ def photos_public(name: str):
     # hold on to an old copy.
     return FileResponse(path=fullFileName, headers={'Cache-Control': 'no-store'})
 
+# PUBLIC ON PURPOSE: no session check.  See "Frank's videos" in readme.md.
+#
 # Frank Roberts' family films, for relatives who have no login.  The page is
 # all_our_photos_app/web/franks-videos.html.  It asks for NNN.mp4 and NNN.jpg;
 # on disk they are 'NNN - Title.mp4' in this month, with the picture of the same
-# name under thumbnails/.  Nothing else in the month matches that pattern, so
-# nothing else is reachable without a session.
+# name under thumbnails/.  This route serves only files named that way - which
+# includes any added later, so give nothing private such a name here.
 FRANKS_FILMS_DIR = os.path.join(ROOT_DIR, '2026-04')
 FRANKS_FILMS_SUBDIRS = {'mp4': '', 'jpg': 'thumbnails'}
 
@@ -1399,6 +1439,7 @@ def get_session(request:Request, id: int) -> Session:
 # API route to get some sessions
 @app.get("/sessions/", response_model=List[Session])
 def get_sessions(request:Request, where: str ='1=0', orderby: str='id', limit: int = 1001, offset: int = 0) -> List[Session]:
+    get_session_from_request(request)
     queryText = f"SELECT * FROM aopsessions where {where} order by {orderby}  LIMIT {limit} OFFSET {offset} "
     try:
         with connection_pool.get_connection() as connection:
@@ -1489,7 +1530,7 @@ def get_snap(request:Request, id: int) -> Snap:
 # API route to get some snaps
 @app.get("/snaps/", response_model=List[Snap])
 def get_snaps(request:Request, where: str = '1=0', orderby: str = 'id', limit: int = 1001, offset: int = 0) -> List[Snap]:
-#    session: Session = get_session_from_request(request) 
+    get_session_from_request(request)
     queryText = f"SELECT * FROM aopsnaps where {where} order by {orderby}  LIMIT {limit} OFFSET {offset} "
     try:
         with connection_pool.get_connection() as connection:

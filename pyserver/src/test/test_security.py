@@ -139,6 +139,12 @@ class TestUploadFilenameBasename:
 
 class TestFindEndpointSanitization:
 
+    @pytest.fixture(autouse=True)
+    def signed_in(self, monkeypatch):
+        """/find needs a session; that check has its own tests."""
+        monkeypatch.setattr('src.aopservermain.get_session_from_request',
+                            lambda request: None)
+
     def test_unknown_key_returns_404_not_500(self):
         """A missing find key should return 404, not 500."""
         response = client.get('/find/nonexistent_key_xyz')
